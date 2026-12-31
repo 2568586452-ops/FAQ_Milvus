@@ -15,7 +15,8 @@ from base.config import config
 
 
 class SQLClient:
-    """封装 jpkb 表（id, subject_name, question, answer）的查询操作。
+    """封装 jpkb 表（id, subject_name, question, answer）的查询操作，
+    以及 conversations 会话记忆表（id, session_id, question, answer, timestamp）的读写操作。
 
     用法::
 
@@ -60,6 +61,134 @@ class SQLClient:
             )
             rows = cursor.fetchall()
         return [row['answer'] for row in rows]
+    # ==================================会话记忆相关=================================
+    # conversations 表结构：id(自增主键) / session_id / question / answer / timestamp
+    # 每个会话仅保留最近 MAX_HISTORY_TURNS 轮对话，超出的旧记录在写入时裁剪
+    MAX_HISTORY_TURNS = 5
+
+    def fetch_recent_history(self, session_id: str) -> list:
+        """获取最近 MAX_HISTORY_TURNS 轮对话历史，按时间正序返回。
+
+        :param session_id: 会话ID
+        :return: [{"question": ..., "answer": ...}, ...]
+        """
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT question, answer
+                    FROM conversations
+                    WHERE session_id = %s
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT %s
+                """, (session_id, self.MAX_HISTORY_TURNS))
+                rows = cursor.fetchall()
+            history = [{"question": row['question'], "answer": row['answer']} for row in rows]
+            return history[::-1]  # 反转结果，按时间正序返回
+        except pymysql.MySQLError as e:
+            logger.error(f"获取对话历史失败: {e}")
+            return []
+
+    def update_session_history(self, session_id: str, question: str, answer: str) -> list:
+        """保存一轮问答并裁剪，仅保留最近 MAX_HISTORY_TURNS 轮对话。
+
+        :return: 更新后的最近对话历史（时间正序）
+        """
+        try:
+            with self.connection.cursor() as cursor:
+                # 1. 插入新对话
+                cursor.execute("""
+                    INSERT INTO conversations (session_id, question, answer, timestamp)
+                    VALUES (%s, %s, %s, NOW())
+                """, (session_id, question, answer))
+
+                # 2. 删除超出最近 N 轮的旧记录
+                #    MySQL 不允许 LIMIT 直接出现在 IN 子查询中，需再包一层派生表
+                cursor.execute("""
+                    DELETE FROM conversations
+                    WHERE session_id = %s AND id NOT IN (
+                        SELECT id FROM (
+                            SELECT id
+                            FROM conversations
+                            WHERE session_id = %s
+                            ORDER BY timestamp DESC, id DESC
+                            LIMIT %s
+                        ) AS keep
+                    )
+                """, (session_id, session_id, self.MAX_HISTORY_TURNS))
+            self.connection.commit()
+            return self.fetch_recent_history(session_id)
+        except pymysql.MySQLError as e:
+            logger.error(f"更新会话历史失败: {e}")
+            self.connection.rollback()
+            raise
+
+    def clear_session_history(self, session_id: str) -> bool:
+        """清除指定会话的全部历史记录。"""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    DELETE FROM conversations
+                    WHERE session_id = %s
+                """, (session_id,))
+            self.connection.commit()
+            logger.info(f"会话 {session_id} 历史已清除")
+            return True
+        except pymysql.MySQLError as e:
+            logger.error(f"清除会话历史失败: {e}")
+            self.connection.rollback()
+            return False
+
+    def clear_all_sessions_history(self) -> bool:
+        """清除所有会话的全部历史记录。"""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("DELETE FROM conversations")
+            self.connection.commit()
+            logger.info("所有会话历史已清除")
+            return True
+        except pymysql.MySQLError as e:
+            logger.error(f"清除所有会话历史失败: {e}")
+            self.connection.rollback()
+            return False
+
+    def fetch_all_sessions(self) -> list:
+        """获取所有会话列表（按最新时间排序）。
+
+        :return: [{"session_id": ..., "count": ..., "last_time": "YYYY-MM-DD HH:MM:SS"}, ...]
+        """
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT session_id, COUNT(*) AS turn_count, MAX(timestamp) AS last_time
+                    FROM conversations
+                    GROUP BY session_id
+                    ORDER BY last_time DESC
+                """)
+                rows = cursor.fetchall()
+            return [{
+                "session_id": row['session_id'],
+                "count": row['turn_count'],
+                "last_time": row['last_time'].strftime("%Y-%m-%d %H:%M:%S") if row['last_time'] else ""
+            } for row in rows]
+        except pymysql.MySQLError as e:
+            logger.error(f"获取会话列表失败: {e}")
+            return []
+
+    def get_session_count(self, session_id: str) -> int:
+        """获取指定会话的对话总轮数。"""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT COUNT(*) AS cnt
+                    FROM conversations
+                    WHERE session_id = %s
+                """, (session_id,))
+                row = cursor.fetchone()
+            return row['cnt']
+        except pymysql.MySQLError as e:
+            logger.error(f"获取会话总数失败: {e}")
+            return 0
+
 
     def close(self):
         """关闭数据库连接。"""

@@ -10,5 +10,7 @@ if __name__ == "__main__":
             break
         subj = input("学科名称(回车不限定)：").strip() or None
 
-        ans = rag.generate_answers(q, subj)
-        print(f"✅ 答案：{ans}\n")
+        print("✅ 答案：", end="")
+        for chunk in rag.generate_answers(q, subj):
+            print(chunk, end="", flush=True)
+        print("\n")

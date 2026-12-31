@@ -36,8 +36,12 @@ class RAGSystem:
         logger.info("大模型初始化完成")
         self.ss = StrategySelector()
 
-    def generate_answers(self, query, source_filter=None):
-        """问答请求：意图分类 → 检索（专业问题）→ 大模型生成"""
+    def generate_answers(self, query, source_filter=None, history=None):
+        """问答请求：意图分类 → 检索（专业问题）→ 大模型生成
+
+        :param history: 会话历史 [{"question": ..., "answer": ...}]（时间正序），
+                        用于多轮对话中的上下文理解；None 表示单轮问答
+        """
         if not query or len(query.strip()) == 0:
             return "请输入有效的问题~"
 
@@ -58,17 +62,31 @@ class RAGSystem:
                 context = "未找到相关专业知识"
 
         prompt = RAGPrompts.rag_prompt().format(context=context,
+                                                history=self._format_history(history),
                                                 question=query,
                                                 phone=config.CUSTOMER_SERVICE_PHONE)
         logger.debug(f"最终发送大模型提示词: {prompt[:300]}...")
+        # ====================== 3. 调用大模型生成答案 ======================
         try:
-            response = self.llm.invoke(prompt)
-            answer = response.content.strip()
-            logger.info("答案生成成功")
-            return answer
+            # 流式返回
+            for chunk in self.llm.stream(prompt):
+                if chunk.content:
+                    yield chunk.content
+
         except Exception as e:
-            logger.error(f"大模型调用失败: {e}")
-            return f"抱歉，服务暂时出现问题，请联系人工客服：{config.CUSTOMER_SERVICE_PHONE}"
+            logger.error(f"LLM 流式错误: {e}")
+            yield f"抱歉，处理出错，请联系客服：{config.CUSTOMER_SERVICE_PHONE}"
+
+    @staticmethod
+    def _format_history(history):
+        """把会话历史格式化为提示词文本；空历史返回空串。"""
+        if not history:
+            return ""
+        lines = []
+        for turn in history:
+            lines.append(f"用户：{turn.get('question', '')}")
+            lines.append(f"助手：{turn.get('answer', '')}")
+        return "\n".join(lines)
 if __name__ == '__main__':
     unique_docs = RAGSystem()
     # 测试专业问题
@@ -81,5 +99,8 @@ if __name__ == '__main__':
     # 测试三种策略都会自动走
     #answer = rag_system.generate_answer(query="AI智能应用学科的课程目录是怎样的")# 直接检索
     #answer = rag_system.generate_answer(query="人工智能学科和AI智能应用学科区别是什么") # 子查询检索
-    answer = unique_docs.generate_answers(query="人工智能学科在教育领域的应用有哪些？")# 假设问题检索
-    print(answer)
+    answer = unique_docs.generate_answers(query="人工智能学科在教育领域的应用有哪些？")  # 假设问题检索
+    print("系统回答（流式）：")
+    for chunk in answer:
+        print(chunk, end="", flush=True)
+    print()

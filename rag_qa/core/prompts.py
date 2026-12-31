@@ -6,22 +6,27 @@ from langchain_core.prompts import PromptTemplate
 # 定义 RAGPrompts 类，用于管理所有 Prompt 模板
 class RAGPrompts:
 
-    # ====================== 基础 RAG 问答（无历史） ======================
+    # ====================== 基础 RAG 问答（含多轮对话历史） ======================
     @staticmethod
     def rag_prompt():
         return PromptTemplate(
-            template="""  
-            你是一个智能助手，帮助用户回答问题。  
-            如果提供了上下文，请基于上下文回答；如果没有上下文，请直接根据你的知识回答。  
+            template="""
+            你是一个智能助手，帮助用户回答问题。
+            以下是用户与助手此前的对话历史（可能为空）：
+
+            {history}
+
+            请结合历史对话理解当前问题（如“它”“这个”等指代），历史与当前问题无关时忽略。
+            如果提供了上下文，请基于上下文回答；如果没有上下文，请直接根据你的知识回答。
             如果答案来源于检索到的文档，请在回答中说明。
 
-            上下文: {context}  
-            问题: {question}  
+            上下文: {context}
+            问题: {question}
 
-            如果无法回答，请回复：“信息不足，无法回答，请联系人工客服，电话：{phone}。”  
-            回答:  
+            如果无法回答，请回复：“信息不足，无法回答，请联系人工客服，电话：{phone}。”
+            回答:
             """,
-            input_variables=["context", "question", "phone"],
+            input_variables=["context", "history", "question", "phone"],
         )
 
 

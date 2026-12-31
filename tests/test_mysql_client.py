@@ -3,6 +3,7 @@
 import os
 import sys
 import unittest
+from datetime import datetime
 from unittest import mock
 
 # 确保可以从项目根目录导入 base / mysql_qa 包
@@ -101,6 +102,68 @@ class TestSQLClientUnit(unittest.TestCase):
         with SQLClient() as client:
             self.assertIsNotNone(client.connection)
         self.mock_connection.close.assert_called_once()
+
+
+class TestSessionMemoryUnit(unittest.TestCase):
+    """单元测试：conversations 会话记忆表相关方法（mock 掉 MySQL）。"""
+
+    def setUp(self):
+        patcher = mock.patch('mysql_qa.db.mysql_client.pymysql.connect')
+        self.mock_connect = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mock_connection = self.mock_connect.return_value
+        self.client = SQLClient()
+
+    def test_fetch_recent_history_returns_chronological_order(self):
+        """历史应返回时间正序（SQL 倒序取最近 N 条后反转）。"""
+        rows = [
+            {'question': 'Q3', 'answer': 'A3'},
+            {'question': 'Q2', 'answer': 'A2'},
+        ]
+        self.mock_connection.cursor.return_value = make_fake_cursor(rows)
+        history = self.client.fetch_recent_history('s1')
+        self.assertEqual(
+            history,
+            [{'question': 'Q2', 'answer': 'A2'}, {'question': 'Q3', 'answer': 'A3'}],
+        )
+
+    def test_update_session_history_inserts_then_trims(self):
+        """更新历史应依次：INSERT 新对话 → DELETE 超出5轮的旧记录 → commit。"""
+        self.mock_connection.cursor.return_value = make_fake_cursor([])
+        self.client.update_session_history('s1', 'Q', 'A')
+        calls = self.mock_connection.cursor.return_value.execute.call_args_list
+        self.assertEqual(len(calls), 3)  # INSERT + DELETE + SELECT（内部读回历史）
+        self.assertIn('INSERT INTO conversations', calls[0].args[0])
+        self.assertEqual(calls[0].args[1], ('s1', 'Q', 'A'))
+        self.assertIn('DELETE FROM conversations', calls[1].args[0])
+        self.assertEqual(calls[1].args[1], ('s1', 's1', 5))
+        self.mock_connection.commit.assert_called_once()
+
+    def test_clear_session_history(self):
+        """清除指定会话历史应执行参数化 DELETE 并 commit。"""
+        self.mock_connection.cursor.return_value = make_fake_cursor([])
+        self.assertTrue(self.client.clear_session_history('s1'))
+        execute = self.mock_connection.cursor.return_value.execute
+        self.assertIn('DELETE FROM conversations', execute.call_args.args[0])
+        self.assertEqual(execute.call_args.args[1], ('s1',))
+        self.mock_connection.commit.assert_called_once()
+
+    def test_get_session_count(self):
+        """会话轮数应按 DictCursor 的列名取值。"""
+        fake_cursor = make_fake_cursor([])
+        fake_cursor.fetchone.return_value = {'cnt': 7}
+        self.mock_connection.cursor.return_value = fake_cursor
+        self.assertEqual(self.client.get_session_count('s1'), 7)
+
+    def test_fetch_all_sessions_formats_datetime(self):
+        """会话列表应含 session_id / 轮数 / 格式化后的最新时间。"""
+        rows = [{'session_id': 's1', 'turn_count': 2,
+                 'last_time': datetime(2026, 1, 1, 10, 30, 0)}]
+        self.mock_connection.cursor.return_value = make_fake_cursor(rows)
+        sessions = self.client.fetch_all_sessions()
+        self.assertEqual(sessions, [{
+            'session_id': 's1', 'count': 2, 'last_time': '2026-01-01 10:30:00',
+        }])
 
 
 def _db_reachable():
